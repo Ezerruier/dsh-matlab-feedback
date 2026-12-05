@@ -248,6 +248,32 @@ test('runCapture honors exec.signal abort', async () => {
   await assert.rejects(result, (error) => error === reason);
 });
 
+for (const [label, run, input] of [
+  ['capture', runCapture, {outDir: 'fake-output'}],
+  ['stage', runStageCode, {code: 'disp(1)'}],
+]) {
+  test(`${label} cancellation and timeout settle without a child close event`, {timeout: 1000}, async () => {
+    const controller = new AbortController();
+    const reason = new Error('user cancelled');
+    const child = createFakeChild({autoClose: null, closeOnKill: false});
+    const invoke = (options) => run({...input, checkScript: false, ...options});
+
+    const pending = invoke({signal: controller.signal, spawnImpl: () => child});
+    controller.abort(reason);
+    await assert.rejects(pending, (error) => error === reason);
+    assert.equal(child.killed, true);
+
+    await assert.rejects(
+      invoke({signal: controller.signal, spawnImpl: () => assert.fail('started an already cancelled operation')}),
+      (error) => error === reason,
+    );
+
+    const timedOutChild = createFakeChild({autoClose: null, closeOnKill: false});
+    await assert.rejects(invoke({timeoutMs: 15, spawnImpl: () => timedOutChild}), {kind: 'TIMEOUT'});
+    assert.equal(timedOutChild.killed, true);
+  });
+}
+
 /* ------------------------------------------------------------------ */
 /* Manifest normalization                                              */
 /* ------------------------------------------------------------------ */

@@ -163,6 +163,15 @@ function abortReason(signal) {
   return error;
 }
 
+function terminateChild(child) {
+  const forceKill = setTimeout(() => {
+    try { child.kill('SIGKILL'); } catch { /* child already exited */ }
+  }, 2_000);
+  forceKill.unref?.();
+  child.once('close', () => clearTimeout(forceKill));
+  try { child.kill(); } catch { /* force-kill fallback remains scheduled */ }
+}
+
 function stderrSuffix(stderr) {
   const tail = tailChars(typeof stderr === 'string' ? stderr.trim() : '', 800);
   return tail.text.length > 0 ? ` stderr: ${tail.text}` : '';
@@ -270,6 +279,7 @@ export function runStageCode({
   powershellPath = resolvePowerShellPath(),
   checkScript = true,
 } = {}) {
+  if (signal?.aborted) return Promise.reject(abortReason(signal));
   const args = buildStageArguments({scriptPath, code});
   if (checkScript && !existsSync(scriptPath)) {
     return Promise.reject(new CaptureError(`The MATLAB staging script is missing: ${scriptPath}. The dsh-matlab-feedback bundle is incomplete; reinstall it.`, 'NO_SCRIPT'));
@@ -285,14 +295,11 @@ export function runStageCode({
     const stdoutChunks = [];
     const stderrChunks = [];
     let settled = false;
-    let timedOut = false;
     let timer = null;
-    let killTimer = null;
     const finish = (settle, value) => {
       if (settled) return;
       settled = true;
       if (timer !== null) clearTimeout(timer);
-      if (killTimer !== null) clearTimeout(killTimer);
       try {
         signal?.removeEventListener?.('abort', onAbort);
       } catch {
@@ -301,15 +308,12 @@ export function runStageCode({
       settle(value);
     };
     const onAbort = () => {
-      try {
-        child.kill();
-      } catch {
-        /* ignore */
-      }
+      finish(reject, abortReason(signal));
+      terminateChild(child);
     };
     if (signal) {
       if (signal.aborted) {
-        finish(reject, abortReason(signal));
+        onAbort();
         return;
       }
       try {
@@ -319,20 +323,8 @@ export function runStageCode({
       }
     }
     timer = setTimeout(() => {
-      timedOut = true;
-      try {
-        child.kill();
-      } catch {
-        /* ignore */
-      }
-      killTimer = setTimeout(() => {
-        try {
-          child.kill('SIGKILL');
-        } catch {
-          /* ignore */
-        }
-      }, 2_000);
-      killTimer.unref?.();
+      finish(reject, new CaptureError(`MATLAB staging timed out after ${timeoutMs} ms. Check MATLAB before retrying because the line may already be staged.`, 'TIMEOUT'));
+      terminateChild(child);
     }, timeoutMs);
     const onChunk = (target) => (chunk) => {
       const list = target === 'stdout' ? stdoutChunks : stderrChunks;
@@ -347,10 +339,6 @@ export function runStageCode({
     child.once('close', (exitCode) => {
       const stdout = decodePowerShellOutput(Buffer.concat(stdoutChunks));
       const stderr = decodePowerShellOutput(Buffer.concat(stderrChunks));
-      if (timedOut) {
-        finish(reject, new CaptureError(`MATLAB staging timed out after ${timeoutMs} ms. The code may not be staged; check MATLAB before retrying.`, 'TIMEOUT'));
-        return;
-      }
       if (signal?.aborted) {
         finish(reject, abortReason(signal));
         return;
@@ -405,6 +393,7 @@ export function runCapture({
   powershellPath = resolvePowerShellPath(),
   checkScript = true,
 } = {}) {
+  if (signal?.aborted) return Promise.reject(abortReason(signal));
   const args = buildCaptureArguments({scriptPath, outDir, mode});
   if (checkScript && !existsSync(scriptPath)) {
     return Promise.reject(new CaptureError(`The MATLAB capture script is missing: ${scriptPath}. The dsh-matlab-feedback bundle is incomplete; reinstall it.`, 'NO_SCRIPT'));
@@ -422,14 +411,11 @@ export function runCapture({
     const stderrChunks = [];
     let stderrBytes = 0;
     let settled = false;
-    let timedOut = false;
     let timer = null;
-    let killTimer = null;
     const finish = (settle, value) => {
       if (settled) return;
       settled = true;
       if (timer !== null) clearTimeout(timer);
-      if (killTimer !== null) clearTimeout(killTimer);
       try {
         signal?.removeEventListener?.('abort', onAbort);
       } catch {
@@ -438,11 +424,8 @@ export function runCapture({
       settle(value);
     };
     const onAbort = () => {
-      try {
-        child.kill();
-      } catch {
-        /* ignore */
-      }
+      finish(reject, abortReason(signal));
+      terminateChild(child);
     };
     const stdoutText = () => decodePowerShellOutput(Buffer.concat(stdoutChunks));
     const stderrText = () => decodePowerShellOutput(Buffer.concat(stderrChunks));
@@ -462,7 +445,7 @@ export function runCapture({
     };
     if (signal) {
       if (signal.aborted) {
-        finish(reject, abortReason(signal));
+        onAbort();
         return;
       }
       try {
@@ -472,20 +455,8 @@ export function runCapture({
       }
     }
     timer = setTimeout(() => {
-      timedOut = true;
-      try {
-        child.kill();
-      } catch {
-        /* ignore */
-      }
-      killTimer = setTimeout(() => {
-        try {
-          child.kill('SIGKILL');
-        } catch {
-          /* ignore */
-        }
-      }, 2_000);
-      killTimer.unref?.();
+      finish(reject, new CaptureError(`MATLAB capture timed out after ${timeoutMs} ms.${stderrSuffix(stderrText())}`, 'TIMEOUT'));
+      terminateChild(child);
     }, timeoutMs);
     // Keep the timeout timer referenced so a pending capture stays observable.
     child.stdout?.on('data', onChunk('stdout'));
@@ -494,10 +465,6 @@ export function runCapture({
       finish(reject, new CaptureError(`Unable to start the MATLAB capture script (${powershellPath}): ${error.message}`, 'SPAWN', {cause: error}));
     });
     child.once('close', (code, exitSignal) => {
-      if (timedOut) {
-        finish(reject, new CaptureError(`MATLAB capture timed out after ${timeoutMs} ms.${stderrSuffix(stderrText())}`, 'TIMEOUT'));
-        return;
-      }
       if (signal?.aborted) {
         finish(reject, abortReason(signal));
         return;
